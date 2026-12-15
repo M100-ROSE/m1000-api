@@ -1,0 +1,18 @@
+{
+  "name": "m1000-api",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Plataforma M-1000: API REST completa (Node + Fastify + SQLite) com auth, estoque, tarefas, biblioteca/empréstimos e finanças.",
+  "type": "module",
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --watch src/server.js",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "fastify": "^5.6.0"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}
