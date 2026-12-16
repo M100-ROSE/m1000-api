@@ -15,6 +15,19 @@ npm test           # suíte node:test (app via app.inject, sem abrir porta)
 
 Login inicial (seed): `admin` / `m1000senha` — ou registre seu usuário em `POST /auth/registrar`.
 
+Saída real da suíte de testes (`npm test`, via `app.inject`, sem abrir porta):
+
+```
+▶ finanças
+  ✔ registra entradas/saídas e resume saldo, categorias e meses
+▶ painel
+  ✔ agrega os cinco domínios em um resumo só
+ℹ tests 9
+ℹ suites 6
+ℹ pass 9
+ℹ fail 0
+```
+
 ```bash
 TOKEN=$(curl -s -X POST localhost:3000/auth/login -H 'Content-Type: application/json' \
   -d '{"usuario":"admin","senha":"m1000senha"}' | node -e "let d='';process.stdin.on('data',c=>d+=c).on('end',()=>console.log(JSON.parse(d).token))")
