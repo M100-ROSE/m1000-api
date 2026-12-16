@@ -22,8 +22,10 @@ import {
   devolverLivro,
   emprestarLivro,
   estatisticasLivros,
+  estoqueBaixo,
   favoritarLivro,
   importarComponentes,
+  listarAuditoria,
   listarComponentesPaginado,
   listarEmprestimos,
   listarLivros,
@@ -32,7 +34,9 @@ import {
   listarTransacoes,
   moverTarefa,
   movimentar,
+  paginarItens,
   paraCsvComponentes,
+  registrarAuditoria,
   registrarUsuario,
   removerComponente,
   removerLivro,
@@ -70,6 +74,54 @@ export function buildApp({ caminhoBanco = ':memory:', segredo = SEGREDO_PADRAO }
 
   const protegido = { preHandler: autenticar }
 
+  async function autenticarAdmin(request, reply) {
+    await autenticar(request, reply)
+    if (reply.sent) return
+    if (request.usuario !== 'admin')
+      reply.code(403).send({ erro: 'Acesso restrito ao administrador.' })
+  }
+
+  const somenteAdmin = { preHandler: autenticarAdmin }
+
+  // Auditoria: registra POST/PUT/DELETE bem-sucedidos (2xx). Sem corpo/senha nos detalhes.
+  app.addHook('onSend', (request, reply, payload, done) => {
+    try {
+      const mutacao = ['POST', 'PUT', 'DELETE'].includes(request.method)
+      if (mutacao && reply.statusCode >= 200 && reply.statusCode < 300) {
+        const caminho = (request.url ?? '').split('?')[0]
+        const recurso = caminho.split('/').filter(Boolean)[0] ?? ''
+        let recursoId = request.params?.id !== undefined ? Number(request.params.id) : null
+        if (!Number.isFinite(recursoId)) recursoId = null
+        if (recursoId === null && payload) {
+          try {
+            const corpo = JSON.parse(Buffer.isBuffer(payload) ? payload.toString('utf8') : String(payload))
+            if (corpo && typeof corpo === 'object' && Number.isFinite(Number(corpo.id))) recursoId = Number(corpo.id)
+          } catch {
+            // payload vazio (204) ou não-JSON: mantém null/params
+          }
+        }
+        const usuario =
+          request.usuario ??
+          (request.body && typeof request.body.usuario === 'string' ? request.body.usuario : null)
+        registrarAuditoria(db, {
+          usuario,
+          acao: request.method,
+          recurso,
+          recursoId,
+          detalhes: {
+            metodo: request.method,
+            rota: request.routeOptions?.url ?? caminho,
+            caminho,
+            statusCode: reply.statusCode,
+          },
+        })
+      }
+    } catch {
+      // Auditoria nunca deve derrubar a resposta da requisição.
+    }
+    done()
+  })
+
   app.get('/saude', async () => ({
     status: 'ok',
     servico: 'm1000-api',
@@ -97,15 +149,22 @@ export function buildApp({ caminhoBanco = ':memory:', segredo = SEGREDO_PADRAO }
   })
 
   // ---------------------------------------------------------- estoque
-  app.get('/componentes', protegido, async (request) =>
-    listarComponentesPaginado(db, {
-      categoria: request.query.categoria,
-      busca: request.query.busca,
-      somenteBaixo: request.query.baixo === 'true',
-      limite: request.query.limite,
-      deslocamento: request.query.deslocamento,
-    }),
-  )
+  app.get('/componentes', protegido, async (request, reply) => {
+    try {
+      return listarComponentesPaginado(db, {
+        categoria: request.query.categoria,
+        busca: request.query.busca,
+        somenteBaixo: request.query.baixo === 'true',
+        limite: request.query.limite,
+        deslocamento: request.query.deslocamento,
+        pagina: request.query.pagina,
+        porPagina: request.query.porPagina,
+        ordenar: request.query.ordenar,
+      })
+    } catch (e) {
+      return tratarErro(reply, e)
+    }
+  })
 
   app.post('/componentes', protegido, async (request, reply) => {
     try {
@@ -190,16 +249,24 @@ export function buildApp({ caminhoBanco = ':memory:', segredo = SEGREDO_PADRAO }
     removidas: apagarTarefasConcluidas(db),
   }))
 
-  app.get('/tarefas', protegido, async (request) => ({
-    tarefas: listarTarefas(db, {
-      status: request.query.status,
-      prioridade: request.query.prioridade,
-      busca: request.query.busca,
-      tag: request.query.tag,
-      vencidas: request.query.vencidas === 'true',
-      ordenar: request.query.ordenar,
-    }),
-  }))
+  app.get('/tarefas', protegido, async (request, reply) => {
+    try {
+      return paginarItens(
+        listarTarefas(db, {
+          status: request.query.status,
+          prioridade: request.query.prioridade,
+          busca: request.query.busca,
+          tag: request.query.tag,
+          vencidas: request.query.vencidas === 'true',
+          ordenar: request.query.ordenar,
+        }),
+        request.query,
+        'tarefas',
+      )
+    } catch (e) {
+      return tratarErro(reply, e)
+    }
+  })
 
   app.post('/tarefas', protegido, async (request, reply) => {
     try {
@@ -242,16 +309,24 @@ export function buildApp({ caminhoBanco = ':memory:', segredo = SEGREDO_PADRAO }
   })
 
   // ---------------------------------------------------------- biblioteca
-  app.get('/livros', protegido, async (request) => ({
-    livros: listarLivros(db, {
-      genero: request.query.genero,
-      busca: request.query.busca,
-      lido: request.query.lido,
-      favorito: request.query.favorito,
-      ordenar: request.query.ordenar,
-      ordem: request.query.ordem,
-    }),
-  }))
+  app.get('/livros', protegido, async (request, reply) => {
+    try {
+      return paginarItens(
+        listarLivros(db, {
+          genero: request.query.genero,
+          busca: request.query.busca,
+          lido: request.query.lido,
+          favorito: request.query.favorito,
+          ordenar: request.query.ordenar,
+          ordem: request.query.ordem,
+        }),
+        request.query,
+        'livros',
+      )
+    } catch (e) {
+      return tratarErro(reply, e)
+    }
+  })
 
   app.post('/livros', protegido, async (request, reply) => {
     try {
@@ -335,26 +410,44 @@ export function buildApp({ caminhoBanco = ':memory:', segredo = SEGREDO_PADRAO }
     }
   })
 
-  app.get('/emprestimos', protegido, async (request) => ({
-    emprestimos: listarEmprestimos(db, {
-      ativos: request.query.ativos,
-      atrasados: request.query.atrasados,
-    }),
-  }))
+  app.get('/emprestimos', protegido, async (request, reply) => {
+    try {
+      return paginarItens(
+        listarEmprestimos(db, {
+          ativos: request.query.ativos,
+          atrasados: request.query.atrasados,
+          ordenar: request.query.ordenar,
+        }),
+        request.query,
+        'emprestimos',
+      )
+    } catch (e) {
+      return tratarErro(reply, e)
+    }
+  })
 
   // ---------------------------------------------------------- finanças
   app.get('/financas/resumo', protegido, async (request) =>
     resumoFinancas(db, { mes: request.query.mes }),
   )
 
-  app.get('/transacoes', protegido, async (request) => ({
-    transacoes: listarTransacoes(db, {
-      tipo: request.query.tipo,
-      categoria: request.query.categoria,
-      mes: request.query.mes,
-      busca: request.query.busca,
-    }),
-  }))
+  app.get('/transacoes', protegido, async (request, reply) => {
+    try {
+      return paginarItens(
+        listarTransacoes(db, {
+          tipo: request.query.tipo,
+          categoria: request.query.categoria,
+          mes: request.query.mes,
+          busca: request.query.busca,
+          ordenar: request.query.ordenar,
+        }),
+        request.query,
+        'transacoes',
+      )
+    } catch (e) {
+      return tratarErro(reply, e)
+    }
+  })
 
   app.post('/transacoes', protegido, async (request, reply) => {
     try {
@@ -384,6 +477,33 @@ export function buildApp({ caminhoBanco = ':memory:', segredo = SEGREDO_PADRAO }
     if (!removerTransacao(db, Number(request.params.id)))
       return reply.code(404).send({ erro: 'Transação não encontrada.' })
     return reply.code(204).send()
+  })
+
+  // ---------------------------------------------------------- auditoria (admin)
+  app.get('/auditoria', somenteAdmin, async (request, reply) => {
+    try {
+      return listarAuditoria(db, {
+        usuario: request.query.usuario,
+        recurso: request.query.recurso,
+        pagina: request.query.pagina,
+        porPagina: request.query.porPagina,
+      })
+    } catch (e) {
+      return tratarErro(reply, e)
+    }
+  })
+
+  // ---------------------------------------------------------- relatórios
+  app.get('/relatorios/estoque-baixo', protegido, async (request, reply) => {
+    try {
+      const limite = request.query.limite === undefined ? 5 : Number(request.query.limite)
+      if (!Number.isInteger(limite) || limite < 0)
+        return reply.code(400).send({ erro: 'Limite deve ser um inteiro ≥ 0.' })
+      const itens = estoqueBaixo(db, limite)
+      return { limite, total: itens.length, itens, componentes: itens }
+    } catch (e) {
+      return tratarErro(reply, e)
+    }
   })
 
   // ---------------------------------------------------------- painel

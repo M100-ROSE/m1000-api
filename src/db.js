@@ -12,6 +12,105 @@ export function erroHttp(mensagem, status = 400) {
   return erro
 }
 
+// ---------------------------------------------------------- paginação/ordenação
+function inteiroOuPadrao(valor, padrao) {
+  if (valor === undefined || valor === null || valor === '') return padrao
+  const numero = Number(valor)
+  return Number.isFinite(numero) ? Math.trunc(numero) : padrao
+}
+
+/**
+ * Normaliza pagina/porPagina (padrão 1/20, teto 100). Compatibilidade:
+ * sem pagina/porPagina, aceita limite/deslocamento legados de /componentes.
+ */
+export function normalizarPaginacao({ pagina, porPagina, limite, deslocamento } = {}) {
+  const temPagina = pagina !== undefined && pagina !== null && pagina !== ''
+  const temPorPagina = porPagina !== undefined && porPagina !== null && porPagina !== ''
+  const temLimite = limite !== undefined && limite !== null && limite !== ''
+  const temDeslocamento = deslocamento !== undefined && deslocamento !== null && deslocamento !== ''
+  if (!temPagina && !temPorPagina && (temLimite || temDeslocamento)) {
+    const porPaginaLegado = Math.min(200, Math.max(1, inteiroOuPadrao(limite, 50)))
+    const deslocamentoLegado = Math.max(0, inteiroOuPadrao(deslocamento, 0))
+    return {
+      pagina: Math.floor(deslocamentoLegado / porPaginaLegado) + 1,
+      porPagina: porPaginaLegado,
+      limite: porPaginaLegado,
+      deslocamento: deslocamentoLegado,
+    }
+  }
+  const paginaOk = Math.max(1, inteiroOuPadrao(pagina, 1))
+  const porPaginaOk = Math.min(100, Math.max(1, inteiroOuPadrao(porPagina, 20)))
+  return {
+    pagina: paginaOk,
+    porPagina: porPaginaOk,
+    limite: porPaginaOk,
+    deslocamento: (paginaOk - 1) * porPaginaOk,
+  }
+}
+
+/** Envolve uma lista já ordenada: {[chave]: fatia, total, pagina, porPagina}. */
+export function paginarItens(itens, consulta = {}, chave = 'itens') {
+  const { pagina, porPagina, deslocamento } = normalizarPaginacao(consulta)
+  return {
+    [chave]: itens.slice(deslocamento, deslocamento + porPagina),
+    total: itens.length,
+    pagina,
+    porPagina,
+  }
+}
+
+function interpretarOrdenacao(ordenar, camposPermitidos, ordem) {
+  if (ordenar === undefined || ordenar === null || ordenar === '') return null
+  const texto = String(ordenar)
+  let campo = texto
+  let direcao = null
+  if (texto.startsWith('-')) {
+    campo = texto.slice(1)
+    direcao = 'desc'
+  } else if (texto.startsWith('+')) {
+    campo = texto.slice(1)
+    direcao = 'asc'
+  }
+  if (!camposPermitidos.includes(campo))
+    throw erroHttp(
+      `Campo de ordenação inválido. Use um de: ${camposPermitidos.join(', ')} (prefixe com - para descendente).`,
+    )
+  return { campo, direcao: direcao ?? (ordem === 'desc' ? 'desc' : 'asc') }
+}
+
+function compararValores(a, b) {
+  if (a == null && b == null) return 0
+  if (a == null) return 1
+  if (b == null) return -1
+  if (typeof a === 'number' && typeof b === 'number') return a - b
+  if (typeof a === 'boolean' && typeof b === 'boolean') return Number(a) - Number(b)
+  return String(a).localeCompare(String(b), 'pt-BR')
+}
+
+/**
+ * Ordena cópia da lista por ?ordenar=campo ou ?ordenar=-campo.
+ * `campos` mapeia nome da API -> propriedade do item ou função (item) => valor.
+ */
+export function ordenarItens(itens, ordenar, campos, { ordem } = {}) {
+  const interpretada = interpretarOrdenacao(ordenar, Object.keys(campos), ordem)
+  if (!interpretada) return itens
+  const { campo, direcao } = interpretada
+  const acessor = campos[campo]
+  const sinal = direcao === 'desc' ? -1 : 1
+  return [...itens].sort((a, b) => {
+    const valorA = typeof acessor === 'function' ? acessor(a) : a[acessor]
+    const valorB = typeof acessor === 'function' ? acessor(b) : b[acessor]
+    if (valorA == null || valorB == null) {
+      const nulos = compararValores(valorA, valorB)
+      if (nulos !== 0) return nulos
+    } else {
+      const cmp = compararValores(valorA, valorB)
+      if (cmp !== 0) return cmp * sinal
+    }
+    return (a.id ?? 0) - (b.id ?? 0)
+  })
+}
+
 export function criarBanco(caminho = ':memory:') {
   const db = new DatabaseSync(caminho)
   db.exec(`
@@ -78,6 +177,17 @@ export function criarBanco(caminho = ':memory:') {
       data TEXT NOT NULL,
       criada_em TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS log_auditoria (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      usuario TEXT,
+      acao TEXT NOT NULL,
+      recurso TEXT NOT NULL,
+      recurso_id INTEGER,
+      detalhes TEXT NOT NULL DEFAULT '{}',
+      criado_em TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_log_auditoria_usuario ON log_auditoria(usuario);
+    CREATE INDEX IF NOT EXISTS idx_log_auditoria_recurso ON log_auditoria(recurso);
   `)
 
   const existe = db.prepare('SELECT COUNT(*) AS total FROM usuarios').get()
@@ -150,7 +260,18 @@ function paraComponente(linha) {
   }
 }
 
-export function listarComponentes(db, { categoria, busca, somenteBaixo } = {}) {
+const CAMPOS_COMPONENTE = {
+  id: 'id',
+  nome: 'nome',
+  categoria: 'categoria',
+  quantidade: 'quantidade',
+  precoCentavos: 'precoCentavos',
+  estoqueMinimo: 'estoqueMinimo',
+  localizacao: 'localizacao',
+  baixoEstoque: 'baixoEstoque',
+}
+
+export function listarComponentes(db, { categoria, busca, somenteBaixo, ordenar } = {}) {
   const condicoes = []
   const params = []
   if (categoria) {
@@ -163,14 +284,24 @@ export function listarComponentes(db, { categoria, busca, somenteBaixo } = {}) {
     params.push(`%${busca}%`)
   }
   const where = condicoes.length ? `WHERE ${condicoes.join(' AND ')}` : ''
-  return db.prepare(`SELECT * FROM componentes ${where} ORDER BY nome`).all(...params).map(paraComponente)
+  const lista = db.prepare(`SELECT * FROM componentes ${where} ORDER BY nome`).all(...params).map(paraComponente)
+  return ordenar ? ordenarItens(lista, ordenar, CAMPOS_COMPONENTE) : lista
 }
 
-export function listarComponentesPaginado(db, { categoria, busca, somenteBaixo, limite, deslocamento } = {}) {
-  const todos = listarComponentes(db, { categoria, busca, somenteBaixo })
-  const lim = Math.min(200, Math.max(1, Math.round(Number(limite)) || 50))
-  const des = Math.max(0, Math.round(Number(deslocamento)) || 0)
-  return { componentes: todos.slice(des, des + lim), total: todos.length, limite: lim, deslocamento: des }
+export function listarComponentesPaginado(
+  db,
+  { categoria, busca, somenteBaixo, limite, deslocamento, pagina, porPagina, ordenar } = {},
+) {
+  const todos = listarComponentes(db, { categoria, busca, somenteBaixo, ordenar })
+  const pag = normalizarPaginacao({ pagina, porPagina, limite, deslocamento })
+  return {
+    componentes: todos.slice(pag.deslocamento, pag.deslocamento + pag.porPagina),
+    total: todos.length,
+    pagina: pag.pagina,
+    porPagina: pag.porPagina,
+    limite: pag.limite,
+    deslocamento: pag.deslocamento,
+  }
 }
 
 export function buscarComponente(db, id) {
@@ -415,10 +546,33 @@ export function listarTarefas(db, { status, prioridade, busca, tag, vencidas, or
 
   const peso = (p) => PRIORIDADES.indexOf(p)
   const lista = linhas.map((l) => paraTarefa(l, hojeIso))
-  if (ordenar === 'prioridade') lista.sort((a, b) => peso(b.prioridade) - peso(a.prioridade) || a.id - b.id)
-  else if (ordenar === 'prazo')
-    lista.sort((a, b) => (a.dataLimite ?? '9999-12-31').localeCompare(b.dataLimite ?? '9999-12-31') || a.id - b.id)
-  return lista
+  if (!ordenar) return lista
+  // Legado: "prioridade" = Alta primeiro; "prazo" = dataLimite crescente.
+  // Prefixo "-" inverte ambos; demais campos usam ordenarItens (400 se inválido).
+  const texto = String(ordenar)
+  const invertido = texto.startsWith('-')
+  const campo = invertido || texto.startsWith('+') ? texto.slice(1) : texto
+  if (campo === 'prioridade') {
+    const sinal = invertido ? 1 : -1
+    return lista.sort((a, b) => sinal * (peso(a.prioridade) - peso(b.prioridade)) || a.id - b.id)
+  }
+  if (campo === 'prazo' || campo === 'dataLimite') {
+    const sinal = invertido ? -1 : 1
+    return lista.sort((a, b) => {
+      if (a.dataLimite == null && b.dataLimite == null) return a.id - b.id
+      if (a.dataLimite == null) return 1
+      if (b.dataLimite == null) return -1
+      return sinal * a.dataLimite.localeCompare(b.dataLimite) || a.id - b.id
+    })
+  }
+  return ordenarItens(lista, ordenar, {
+    id: 'id',
+    titulo: 'titulo',
+    descricao: 'descricao',
+    status: 'status',
+    criadaEm: 'criadaEm',
+    vencida: 'vencida',
+  })
 }
 
 export function buscarTarefa(db, id) {
@@ -532,7 +686,17 @@ function paraLivro(linha) {
   }
 }
 
-const COLUNAS_LIVRO = ['titulo', 'autor', 'ano', 'paginas', 'nota']
+const COLUNAS_LIVRO = {
+  id: 'id',
+  titulo: 'titulo',
+  autor: 'autor',
+  ano: 'ano',
+  genero: 'genero',
+  paginas: 'paginas',
+  nota: 'nota',
+  lido: 'lido',
+  favorito: 'favorito',
+}
 
 export function listarLivros(db, { genero, busca, lido, favorito, ordenar, ordem } = {}) {
   const condicoes = []
@@ -553,8 +717,13 @@ export function listarLivros(db, { genero, busca, lido, favorito, ordenar, ordem
     condicoes.push('favorito = ?')
     params.push(favorito === 'true' ? 1 : 0)
   }
-  const coluna = COLUNAS_LIVRO.includes(ordenar) ? ordenar : 'titulo'
-  const direcao = ordem === 'desc' ? 'DESC' : 'ASC'
+  let coluna = COLUNAS_LIVRO.titulo
+  let direcao = ordem === 'desc' ? 'DESC' : 'ASC'
+  if (ordenar) {
+    const interpretada = interpretarOrdenacao(ordenar, Object.keys(COLUNAS_LIVRO), ordem)
+    coluna = COLUNAS_LIVRO[interpretada.campo]
+    direcao = interpretada.direcao === 'desc' ? 'DESC' : 'ASC'
+  }
   const where = condicoes.length ? `WHERE ${condicoes.join(' AND ')}` : ''
   return db
     .prepare(`SELECT * FROM livros ${where} ORDER BY ${coluna} ${direcao}`)
@@ -758,7 +927,7 @@ export function devolverLivro(db, livroId, { dataDevolucao } = {}) {
   return paraEmprestimo(db.prepare(`${SELECT_EMPRESTIMO} WHERE e.id = ?`).get(ativo.id))
 }
 
-export function listarEmprestimos(db, { ativos, atrasados } = {}) {
+export function listarEmprestimos(db, { ativos, atrasados, ordenar } = {}) {
   let lista = db
     .prepare(`${SELECT_EMPRESTIMO} ORDER BY e.data_emprestimo DESC, e.id DESC`)
     .all()
@@ -766,7 +935,18 @@ export function listarEmprestimos(db, { ativos, atrasados } = {}) {
   if (ativos === 'true' || ativos === 'false')
     lista = lista.filter((e) => e.ativo === (ativos === 'true'))
   if (atrasados === 'true') lista = lista.filter((e) => e.atrasado)
-  return lista
+  if (!ordenar) return lista
+  return ordenarItens(lista, ordenar, {
+    id: 'id',
+    livroId: 'livroId',
+    livroTitulo: 'livroTitulo',
+    livroAutor: 'livroAutor',
+    pessoa: 'pessoa',
+    dataEmprestimo: 'dataEmprestimo',
+    dataDevolucaoPrevista: 'dataDevolucaoPrevista',
+    dataDevolucao: 'dataDevolucao',
+    diasAtraso: 'diasAtraso',
+  })
 }
 
 // ---------------------------------------------------------------- finanças
@@ -819,7 +999,7 @@ export function criarTransacao(db, corpo) {
   return paraTransacao(db.prepare('SELECT * FROM transacoes WHERE id = ?').get(Number(info.lastInsertRowid)))
 }
 
-export function listarTransacoes(db, { tipo, categoria, mes, busca } = {}) {
+export function listarTransacoes(db, { tipo, categoria, mes, busca, ordenar } = {}) {
   const condicoes = []
   const params = []
   if (tipo === 'entrada' || tipo === 'saida') {
@@ -839,10 +1019,20 @@ export function listarTransacoes(db, { tipo, categoria, mes, busca } = {}) {
     params.push(`%${busca}%`)
   }
   const where = condicoes.length ? `WHERE ${condicoes.join(' AND ')}` : ''
-  return db
+  const lista = db
     .prepare(`SELECT * FROM transacoes ${where} ORDER BY data DESC, id DESC`)
     .all(...params)
     .map(paraTransacao)
+  if (!ordenar) return lista
+  return ordenarItens(lista, ordenar, {
+    id: 'id',
+    descricao: 'descricao',
+    tipo: 'tipo',
+    valorCentavos: 'valorCentavos',
+    categoria: 'categoria',
+    data: 'data',
+    criadaEm: 'criadaEm',
+  })
 }
 
 export function buscarTransacao(db, id) {
@@ -945,6 +1135,73 @@ export function resumoPainel(db) {
       saidasCentavos: financas.saidasCentavos,
     },
   }
+}
+
+// ---------------------------------------------------------------- auditoria
+function paraAuditoria(linha) {
+  if (!linha) return null
+  let detalhes = {}
+  try {
+    detalhes = JSON.parse(linha.detalhes || '{}')
+  } catch {
+    detalhes = {}
+  }
+  return {
+    id: linha.id,
+    usuario: linha.usuario,
+    acao: linha.acao,
+    recurso: linha.recurso,
+    recursoId: linha.recurso_id,
+    detalhes,
+    criadoEm: linha.criado_em,
+  }
+}
+
+export function registrarAuditoria(db, { usuario, acao, recurso, recursoId, detalhes } = {}) {
+  const info = db
+    .prepare(
+      'INSERT INTO log_auditoria (usuario, acao, recurso, recurso_id, detalhes, criado_em) VALUES (?, ?, ?, ?, ?, ?)',
+    )
+    .run(
+      usuario ?? null,
+      acao,
+      recurso,
+      recursoId === undefined || recursoId === null || !Number.isFinite(Number(recursoId)) ? null : Number(recursoId),
+      JSON.stringify(detalhes ?? {}),
+      new Date().toISOString(),
+    )
+  return paraAuditoria(db.prepare('SELECT * FROM log_auditoria WHERE id = ?').get(Number(info.lastInsertRowid)))
+}
+
+export function listarAuditoria(db, { usuario, recurso, pagina, porPagina } = {}) {
+  const condicoes = []
+  const params = []
+  if (usuario) {
+    condicoes.push('usuario = ?')
+    params.push(usuario)
+  }
+  if (recurso) {
+    condicoes.push('recurso = ?')
+    params.push(String(recurso).replace(/^\//, '').split('/')[0])
+  }
+  const where = condicoes.length ? `WHERE ${condicoes.join(' AND ')}` : ''
+  const total = Number(db.prepare(`SELECT COUNT(*) AS total FROM log_auditoria ${where}`).get(...params).total)
+  const pag = normalizarPaginacao({ pagina, porPagina })
+  const linhas = db
+    .prepare(`SELECT * FROM log_auditoria ${where} ORDER BY id DESC LIMIT ? OFFSET ?`)
+    .all(...params, pag.porPagina, pag.deslocamento)
+  return { auditoria: linhas.map(paraAuditoria), total, pagina: pag.pagina, porPagina: pag.porPagina }
+}
+
+// ---------------------------------------------------------------- relatórios
+/** Componentes com quantidade <= limite (padrão 5), menor estoque primeiro. */
+export function estoqueBaixo(db, limite = 5) {
+  const lim = limite === undefined || limite === null ? 5 : Number(limite)
+  if (!Number.isInteger(lim) || lim < 0) throw erroHttp('Limite deve ser um inteiro ≥ 0.')
+  return db
+    .prepare('SELECT * FROM componentes WHERE quantidade <= ? ORDER BY quantidade ASC, nome ASC, id ASC')
+    .all(lim)
+    .map(paraComponente)
 }
 
 

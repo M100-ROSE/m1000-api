@@ -60,11 +60,64 @@ GET/POST/PUT/DELETE /livros              POST /livros/:id/concluir | /favoritar
 POST /livros/:id/emprestar | /devolver   GET  /emprestimos | /estatisticas
 PUT  /meta                               GET  /meta/:ano
 GET/POST/PUT/DELETE /transacoes          GET  /financas/resumo?mes=yyyy-mm
-GET  /painel/resumo
+GET  /painel/resumo                      GET  /auditoria (admin)
+GET  /relatorios/estoque-baixo?limite=N
 ```
 
 Tudo (exceto `/saude` e `/auth/*`) exige `Authorization: Bearer <token>` (401 sem/inválido).
 Erros de negócio voltam como `{ erro: "..." }` com o status HTTP adequado (400/404/409).
+
+## ✨ Novidades
+
+### 1. Paginação e ordenação nas listagens
+
+Todas as listagens (`/componentes`, `/tarefas`, `/livros`, `/emprestimos`, `/transacoes`)
+aceitam `?pagina=1&porPagina=20` (padrão: página 1, 20 itens; **teto de 100** por página) e
+`?ordenar=campo` (crescente) ou `?ordenar=-campo` (decrescente). A resposta mantém a chave atual
+de itens (`tarefas`, `livros`, `componentes`…) e adiciona os metadados ao lado:
+`{ tarefas: [...], total, pagina, porPagina }`.
+
+Campos ordenáveis (nomes da resposta da API): componentes — `nome`, `categoria`, `quantidade`,
+`precoCentavos`, `estoqueMinimo`, `localizacao`; tarefas — `titulo`, `descricao`, `status`,
+`prioridade` (legado: Alta→Baixa; `-prioridade` inverte), `prazo`/`dataLimite`, `criadaEm`;
+livros — `titulo`, `autor`, `ano`, `genero`, `paginas`, `nota` (o parâmetro legado
+`?ordem=desc` continua valendo); empréstimos — `dataEmprestimo`, `dataDevolucaoPrevista`,
+`pessoa`, `livroTitulo`, `diasAtraso`; transações — `descricao`, `tipo`, `valorCentavos`,
+`categoria`, `data`, `criadaEm`. Campo inválido retorna `400 { erro }`.
+Compatibilidade: em `/componentes`, `?limite=&deslocamento=` continuam aceitos (sem
+pagina/porPagina) e a resposta segue com `limite`/`deslocamento` além de `pagina`/`porPagina`.
+
+```bash
+curl "localhost:3000/tarefas?pagina=2&porPagina=10&ordenar=-titulo" -H "Authorization: Bearer $TOKEN"
+curl "localhost:3000/componentes?ordenar=quantidade&porPagina=50" -H "Authorization: Bearer $TOKEN"
+```
+
+### 2. Auditoria (`log_auditoria`)
+
+Toda mutação bem-sucedida (`POST`/`PUT`/`DELETE` com 2xx) é registrada automaticamente via hook
+`onSend` do Fastify: usuário (do JWT), ação (método), recurso (primeiro segmento da URL, ex.:
+`tarefas`), `recursoId` (parâmetro `:id` ou id da resposta) e `detalhes` JSON (rota, caminho e
+status — nunca o corpo/senha). Falhas (4xx) não são registradas.
+
+`GET /auditoria` é **somente admin** (usuário `admin`; sem token → 401, usuário comum → 403) e
+aceita `?usuario=&recurso=&pagina=&porPagina=`, retornando
+`{ auditoria: [...], total, pagina, porPagina }` (mais recentes primeiro).
+
+```bash
+curl "localhost:3000/auditoria?recurso=tarefas&pagina=1" -H "Authorization: Bearer $TOKEN"
+curl "localhost:3000/auditoria?usuario=admin&porPagina=50" -H "Authorization: Bearer $TOKEN"
+```
+
+### 3. Relatório de estoque baixo
+
+`GET /relatorios/estoque-baixo?limite=N` (padrão `N=5`, inteiro ≥ 0) lista os componentes com
+`quantidade <= limite`, ordenados por estoque ascendente. Resposta:
+`{ limite, total, itens: [...], componentes: [...] }` (mesma lista nas duas chaves).
+
+```bash
+curl localhost:3000/relatorios/estoque-baixo -H "Authorization: Bearer $TOKEN"
+curl "localhost:3000/relatorios/estoque-baixo?limite=10" -H "Authorization: Bearer $TOKEN"
+```
 
 ## 🗂 Estrutura
 
@@ -76,6 +129,7 @@ src/
   auth.js        # JWT HS256 e hash de senha (node:crypto)
 test/
   app.test.js    # node:test com app.inject (sem porta real)
+  novidades.test.js # paginação/ordenação, auditoria e estoque-baixo
 ```
 
 Feito por [Kaike Guerlinguer (@M100-ROSE)](https://github.com/M100-ROSE) ·
